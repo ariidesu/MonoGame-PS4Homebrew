@@ -1,0 +1,237 @@
+<Project>
+  <PropertyGroup>
+    <PS4Root>$(MSBuildThisFileDirectory)</PS4Root>
+    <PS4BuildDir>$(PS4Root)build\</PS4BuildDir>
+    <PS4DotNetVersion>10.0.10</PS4DotNetVersion>
+    <PS4Toolchain>$(OO_PS4_TOOLCHAIN)</PS4Toolchain>
+    <PS4Version Condition="'$(PS4Version)' == ''">01.00</PS4Version>
+    <PS4Category Condition="'$(PS4Category)' == ''">gd</PS4Category>
+    <PS4LibcHeapMB Condition="'$(PS4LibcHeapMB)' == ''">256</PS4LibcHeapMB>
+    <PS4GcHeapLimit Condition="'$(PS4GcHeapLimit)' == ''">1610612736</PS4GcHeapLimit>
+    <PS4WorkDir>$(MSBuildProjectDirectory)\$(BaseIntermediateOutputPath)ps4\</PS4WorkDir>
+    <PS4Pkg Condition="'$(PS4Pkg)' == ''">$(PS4WorkDir)$(PS4Title).pkg</PS4Pkg>
+    <RestoreAdditionalProjectSources>$(RestoreAdditionalProjectSources);https://api.nuget.org/v3/index.json</RestoreAdditionalProjectSources>
+    <PS4ContentDir Condition="'$(PS4ContentDir)' == '' And '$(PS4ContentProject)' != ''">$([System.IO.Path]::GetDirectoryName($(PS4ContentProject)))\bin\PlayStation4</PS4ContentDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="runtime.win-x64.Microsoft.DotNet.ILCompiler" Version="$(PS4DotNetVersion)" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+    <PackageDownload Include="Microsoft.NETCore.App.Runtime.NativeAOT.linux-musl-x64" Version="[$(PS4DotNetVersion)]" />
+  </ItemGroup>
+
+  <Target Name="PS4CheckSetup" BeforeTargets="Build">
+    <Error Condition="'$(PS4Toolchain)' == ''" Text="Set OO_PS4_TOOLCHAIN to the OpenOrbis PS4Toolchain folder." />
+    <Error Condition="!Exists('$(PS4BuildDir)lib\libmonogame.native.a') Or !Exists('$(PS4BuildDir)runtime\libRuntime.WorkstationGC.a')" Text="The PlayStation 4 platform is not built: run dotnet msbuild $(PS4Root)PlayStation4.Setup.proj" />
+    <Error Condition="'$(PS4Title)' == '' Or '$(PS4TitleId)' == '' Or '$(PS4ContentId)' == '' Or '$(PS4Icon)' == ''" Text="Set PS4Title, PS4TitleId, PS4ContentId and PS4Icon." />
+  </Target>
+
+  <Target Name="PS4Content" AfterTargets="Build" Condition="'$(PS4ContentProject)' != ''">
+    <Exec Command="dotnet &quot;$(PS4Root)..\Artifacts\MonoGame.Content.Builder\Release\mgcb.dll&quot; /quiet $(PS4MgcbArgs) /@:&quot;$([System.IO.Path]::GetFileName($(PS4ContentProject)))&quot; /platform:PlayStation4"
+          WorkingDirectory="$([System.IO.Path]::GetDirectoryName($(PS4ContentProject)))"
+          EnvironmentVariables="PATH=$(PS4BuildDir)bin%3B$([MSBuild]::Escape($(PATH)))" />
+  </Target>
+
+  <Target Name="PS4Aot" AfterTargets="Build" DependsOnTargets="PS4CheckSetup" Inputs="@(IntermediateAssembly);@(ReferenceCopyLocalPaths)" Outputs="$(PS4WorkDir)game.o">
+    <PropertyGroup>
+      <PS4RuntimePack>$(NuGetPackageRoot)microsoft.netcore.app.runtime.nativeaot.linux-musl-x64\$(PS4DotNetVersion)\runtimes\linux-musl-x64\</PS4RuntimePack>
+    </PropertyGroup>
+    <ItemGroup>
+      <PS4AotReference Include="$(OutDir)*.dll" Exclude="$(OutDir)$(TargetFileName)" />
+      <PS4IlcArg Include="$(TargetPath);-o:$(PS4WorkDir)game.o;--targetos:freebsd;--targetarch:x64;--nativelib" />
+      <PS4IlcArg Include="@(PS4AotReference->'-r:%(FullPath)')" />
+      <PS4IlcArg Include="-r:$(PS4RuntimePack)native\%2A.dll;-r:$(PS4RuntimePack)lib\net10.0\%2A.dll" />
+      <PS4IlcArg Include="--initassembly:System.Private.CoreLib;--initassembly:System.Private.StackTraceMetadata;--initassembly:System.Private.TypeLoader;--initassembly:System.Private.Reflection.Execution" />
+      <PS4IlcArg Include="--generateunmanagedentrypoints:System.Private.CoreLib;--export-unmanaged-entrypoints;--stacktracedata" />
+      <PS4IlcArg Include="--directpinvoke:libSystem.Native;--directpinvoke:monogame.native;@(PS4DirectPInvoke->'--directpinvoke:%(Identity)')" />
+      <PS4IlcArg Include="--feature:System.Globalization.Invariant=true;--feature:System.Diagnostics.Tracing.EventSource.IsSupported=false" />
+      <PS4IlcArg Include="--runtimeknob:System.GC.HeapHardLimit=$(PS4GcHeapLimit);--runtimeknob:System.GC.RegionRange=4294967296;--runtimeknob:System.GC.Concurrent=false" />
+    </ItemGroup>
+    <ReadLinesFromFile File="$(PS4Root)ilc.rsp">
+      <Output TaskParameter="Lines" ItemName="PS4IlcArg" />
+    </ReadLinesFromFile>
+    <MakeDir Directories="$(PS4WorkDir)" />
+    <WriteLinesToFile File="$(PS4WorkDir)game.ilc.rsp" Lines="@(PS4IlcArg)" Overwrite="true" />
+    <Exec Command="&quot;$(Pkgruntime_win-x64_Microsoft_DotNet_ILCompiler)\tools\ilc.exe&quot; @&quot;$(PS4WorkDir)game.ilc.rsp&quot;" />
+  </Target>
+
+  <Target Name="PS4Link" AfterTargets="PS4Aot" Inputs="$(PS4WorkDir)game.o;@(PS4NativeLibrary);$(PS4BuildDir)lib\libmonogame.native.a;$(PS4Root)bootstrap\main.c;$(PS4Root)bootstrap\runtime_glue.c" Outputs="$(PS4WorkDir)game.elf">
+    <PropertyGroup>
+      <PS4Clang>clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -c --sysroot=&quot;$(PS4Toolchain)&quot; -isystem &quot;$(PS4Toolchain)\include&quot;</PS4Clang>
+      <PS4Runtime>$(PS4BuildDir)runtime\</PS4Runtime>
+      <PS4Link>ld.lld -m elf_x86_64 -pie --script &quot;$(PS4Toolchain)\link.x&quot; --eh-frame-hdr -L&quot;$(PS4Toolchain)\lib&quot;</PS4Link>
+      <PS4Link>$(PS4Link) --wrap=mmap --wrap=mprotect --wrap=sysconf --wrap=sysctlbyname --wrap=stat --wrap=lstat --wrap=fstat</PS4Link>
+      <PS4Link>$(PS4Link) &quot;$(PS4WorkDir)crt1.o&quot; &quot;$(PS4WorkDir)main.o&quot; &quot;$(PS4WorkDir)runtime_glue.o&quot; &quot;$(PS4WorkDir)game.o&quot;</PS4Link>
+      <PS4Link>$(PS4Link) --whole-archive &quot;$(PS4Runtime)libbootstrapperdll.a&quot; --no-whole-archive</PS4Link>
+      <PS4Link>$(PS4Link) &quot;$(PS4Runtime)libRuntime.WorkstationGC.a&quot; &quot;$(PS4Runtime)libeventpipe-disabled.a&quot;</PS4Link>
+      <PS4Link>$(PS4Link) &quot;$(PS4Runtime)libstandalonegc-disabled.a&quot; &quot;$(PS4Runtime)libaotminipal.a&quot;</PS4Link>
+      <PS4Link>$(PS4Link) &quot;$(PS4Runtime)libSystem.Native.a&quot; &quot;$(PS4Runtime)libRuntime.VxsortDisabled.a&quot;</PS4Link>
+      <PS4Link>$(PS4Link) &quot;$(PS4BuildDir)lib\libmonogame.native.a&quot; &quot;$(PS4BuildDir)lib\libopengnm.a&quot; @(PS4NativeLibrary->'&quot;%(FullPath)&quot;', ' ')</PS4Link>
+      <PS4Link>$(PS4Link) -lc++abi &quot;$(PS4BuildDir)lib\libunwind_cxx.a&quot; -lc++ &quot;$(PS4Runtime)libstdc++compat.a&quot;</PS4Link>
+      <PS4Link>$(PS4Link) -lc -lkernel -lpthread -lm -lSceSysmodule -lSceSystemService -lSceUserService -lSceVideoOut -lSceGnmDriver -lScePad</PS4Link>
+      <PS4Link>$(PS4Link) -lSceCommonDialog -lSceImeDialog -lSceMsgDialog -lSceAudioOut</PS4Link>
+      <PS4Link>$(PS4Link) --defsym=ps4_init_start=ADDR(.init_array) --defsym=ps4_init_end=ADDR(.init_array)+SIZEOF(.init_array)</PS4Link>
+      <PS4Link>$(PS4Link) --defsym=ps4_image_base=ADDR(.text) --defsym=ps4_image_end=ADDR(.bss)+SIZEOF(.bss)</PS4Link>
+      <PS4Link>$(PS4Link) --defsym=ps4_ehhdr_start=ADDR(.eh_frame_hdr) --defsym=ps4_ehhdr_end=ADDR(.eh_frame_hdr)+SIZEOF(.eh_frame_hdr)</PS4Link>
+      <PS4Link>$(PS4Link) -o &quot;$(PS4WorkDir)game.elf&quot;</PS4Link>
+    </PropertyGroup>
+    <Exec Command="$(PS4Clang) &quot;$(PS4Root)bootstrap\main.c&quot; -o &quot;$(PS4WorkDir)main.o&quot;" />
+    <Exec Command="$(PS4Clang) -isystem &quot;$(PS4Root)runtime\include&quot; &quot;$(PS4Root)bootstrap\runtime_glue.c&quot; -o &quot;$(PS4WorkDir)runtime_glue.o&quot;" />
+    <PS4PatchLibcHeap Source="$(PS4Toolchain)\lib\crt1.o" Destination="$(PS4WorkDir)crt1.o" HeapMB="$(PS4LibcHeapMB)" />
+    <Delete Files="$(PS4WorkDir)game.elf" />
+    <Exec Command="$(PS4Link)" IgnoreStandardErrorWarningFormat="true" />
+    <!-- The runtime imports some of its own symbols with a leading underscore (_Rh*); alias each to its plain definition. -->
+    <Exec Command="llvm-nm -D &quot;$(PS4WorkDir)game.elf&quot; &gt; &quot;$(PS4WorkDir)game.undef.txt&quot; &amp;&amp; llvm-nm &quot;$(PS4WorkDir)game.elf&quot; &gt; &quot;$(PS4WorkDir)game.syms.txt&quot;" />
+    <PS4RuntimeAliases Undefined="$(PS4WorkDir)game.undef.txt" Symbols="$(PS4WorkDir)game.syms.txt">
+      <Output TaskParameter="Arguments" PropertyName="PS4Aliases" />
+    </PS4RuntimeAliases>
+    <Delete Files="$(PS4WorkDir)game.elf;$(PS4WorkDir)game.undef.txt;$(PS4WorkDir)game.syms.txt" />
+    <Exec Command="$(PS4Link) $(PS4Aliases)" IgnoreStandardErrorWarningFormat="true" />
+  </Target>
+
+  <Target Name="PS4Package" AfterTargets="PS4Link" Inputs="$(PS4WorkDir)game.elf;$(PS4Icon);@(PS4ContentFile)" Outputs="$(PS4Pkg)" DependsOnTargets="PS4ContentFiles">
+    <PropertyGroup>
+      <PS4Stage>$(PS4WorkDir)stage\</PS4Stage>
+      <PS4Tools>$(PS4Toolchain)\bin\windows\</PS4Tools>
+      <PS4Sfo>$(PS4Stage)sce_sys\param.sfo</PS4Sfo>
+      <!-- Program authority and AUTH_INFO of a game that may use the GPU, VideoOut and system dialogs. -->
+      <PS4AuthInfo>000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000</PS4AuthInfo>
+    </PropertyGroup>
+    <ItemGroup>
+      <PS4SfoEntry Include="APP_TYPE" Type="Integer" MaxSize="4" Value="0" />
+      <PS4SfoEntry Include="APP_VER" Type="Utf8" MaxSize="8" Value="$(PS4Version)" />
+      <PS4SfoEntry Include="ATTRIBUTE" Type="Integer" MaxSize="4" Value="0x20814016" />
+      <PS4SfoEntry Include="ATTRIBUTE2" Type="Integer" MaxSize="4" Value="6" />
+      <PS4SfoEntry Include="CATEGORY" Type="Utf8" MaxSize="4" Value="$(PS4Category)" />
+      <PS4SfoEntry Include="CONTENT_ID" Type="Utf8" MaxSize="48" Value="$(PS4ContentId)" />
+      <PS4SfoEntry Include="DOWNLOAD_DATA_SIZE" Type="Integer" MaxSize="4" Value="0" />
+      <PS4SfoEntry Include="FORMAT" Type="Utf8" MaxSize="4" Value="obs" />
+      <PS4SfoEntry Include="SYSTEM_VER" Type="Integer" MaxSize="4" Value="0x3fc" />
+      <PS4SfoEntry Include="TITLE" Type="Utf8" MaxSize="128" Value="$(PS4Title)" />
+      <PS4SfoEntry Include="TITLE_ID" Type="Utf8" MaxSize="12" Value="$(PS4TitleId)" />
+      <PS4SfoEntry Include="VERSION" Type="Utf8" MaxSize="8" Value="$(PS4Version)" />
+      <PS4Module Include="$(PS4Toolchain)\samples\hello_world\sce_module\*" />
+    </ItemGroup>
+    <RemoveDir Directories="$(PS4Stage)" />
+    <MakeDir Directories="$(PS4Stage)sce_sys\about;$(PS4Stage)sce_module" />
+    <Exec Command="&quot;$(PS4Tools)create-fself.exe&quot; -in &quot;$(PS4WorkDir)game.elf&quot; -out &quot;$(PS4WorkDir)game.oelf&quot; --eboot &quot;$(PS4Stage)eboot.bin&quot; --paid 0x3100000000000002 --authinfo $(PS4AuthInfo)" StandardOutputImportance="low" />
+    <Copy SourceFiles="$(PS4Icon)" DestinationFiles="$(PS4Stage)sce_sys\icon0.png" />
+    <Copy SourceFiles="$(PS4Toolchain)\samples\hello_world\sce_sys\about\right.sprx" DestinationFolder="$(PS4Stage)sce_sys\about" />
+    <Copy SourceFiles="@(PS4Module)" DestinationFolder="$(PS4Stage)sce_module" />
+    <!-- PkgTool targets .NET Core 3.0; run it on the installed .NET. -->
+    <Exec Command="&quot;$(PS4Tools)PkgTool.Core.exe&quot; sfo_new &quot;$(PS4Sfo)&quot;" StandardOutputImportance="low" EnvironmentVariables="DOTNET_ROLL_FORWARD=Major" />
+    <Exec Command="&quot;$(PS4Tools)PkgTool.Core.exe&quot; sfo_setentry &quot;$(PS4Sfo)&quot; %(PS4SfoEntry.Identity) --type %(PS4SfoEntry.Type) --maxsize %(PS4SfoEntry.MaxSize) --value &quot;%(PS4SfoEntry.Value)&quot;" StandardOutputImportance="low" EnvironmentVariables="DOTNET_ROLL_FORWARD=Major" />
+    <Copy SourceFiles="@(PS4ContentFile)" DestinationFiles="@(PS4ContentFile->'$(PS4Stage)Content\%(RecursiveDir)%(Filename)%(Extension)')" />
+    <PS4WriteGp4 StageDir="$(PS4Stage)" ContentId="$(PS4ContentId)" />
+    <Exec Command="&quot;$(PS4Tools)PkgTool.Core.exe&quot; pkg_build pkg.gp4 .." WorkingDirectory="$(PS4Stage)" StandardOutputImportance="low" EnvironmentVariables="DOTNET_ROLL_FORWARD=Major" />
+    <RemoveDir Directories="$(PS4Stage)" />
+    <Move SourceFiles="$(PS4WorkDir)$(PS4ContentId).pkg" DestinationFiles="$(PS4Pkg)" />
+    <Message Importance="high" Text="$(MSBuildProjectName) -&gt; $(PS4Pkg)" />
+  </Target>
+
+  <Target Name="PS4ContentFiles" DependsOnTargets="PS4Content">
+    <ItemGroup>
+      <PS4ContentFile Include="$(PS4ContentDir)\**\*" />
+    </ItemGroup>
+  </Target>
+
+  <UsingTask TaskName="PS4PatchLibcHeap" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Source ParameterType="System.String" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+      <HeapMB ParameterType="System.Int64" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        // OpenOrbis's crt1.o holds sceLibcParam's heap size (8 bytes, -1 = default) at file offset 0x288.
+        var bytes = System.IO.File.ReadAllBytes(Source);
+        System.BitConverter.GetBytes(HeapMB * 1024 * 1024).CopyTo(bytes, 0x288);
+        System.IO.File.WriteAllBytes(Destination, bytes);
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <UsingTask TaskName="PS4RuntimeAliases" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Undefined ParameterType="System.String" Required="true" />
+      <Symbols ParameterType="System.String" Required="true" />
+      <Arguments ParameterType="System.String" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var text = new System.Collections.Generic.HashSet<string>();
+        foreach (var line in System.IO.File.ReadAllLines(Symbols))
+        {
+            var parts = line.Split(new[] { ' ' }, System.StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 3 && (parts[1] == "T" || parts[1] == "t"))
+                text.Add(parts[2]);
+        }
+        var aliases = new System.Text.StringBuilder();
+        foreach (var line in System.IO.File.ReadAllLines(Undefined))
+        {
+            var parts = line.Split(new[] { ' ' }, System.StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 2 && parts[0] == "U" && parts[1].StartsWith("_Rh") && text.Contains(parts[1].Substring(1)))
+                aliases.Append(" --defsym=").Append(parts[1]).Append('=').Append(parts[1].Substring(1));
+        }
+        Arguments = aliases.ToString();
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <UsingTask TaskName="PS4WriteGp4" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <StageDir ParameterType="System.String" Required="true" />
+      <ContentId ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Class" Language="cs"><![CDATA[
+        using System;
+        using System.IO;
+        using System.Linq;
+        using System.Text;
+        using Microsoft.Build.Utilities;
+
+        public class PS4WriteGp4 : Task
+        {
+            public string StageDir { get; set; }
+            public string ContentId { get; set; }
+
+            public override bool Execute()
+            {
+                var root = Path.GetFullPath(StageDir).TrimEnd('\\', '/');
+                var xml = new StringBuilder();
+                xml.AppendLine("<?xml version=\"1.0\"?>");
+                xml.AppendLine("<psproject fmt=\"gp4\" version=\"1000\">");
+                xml.AppendLine("\t<volume><volume_type>pkg_ps4_app</volume_type><volume_id>PS4VOLUME</volume_id><volume_ts>" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "</volume_ts>");
+                xml.AppendLine("\t\t<package content_id=\"" + ContentId + "\" passcode=\"00000000000000000000000000000000\" storage_type=\"digital50\" app_type=\"full\" />");
+                xml.AppendLine("\t\t<chunk_info chunk_count=\"1\" scenario_count=\"1\"><chunks><chunk id=\"0\" layer_no=\"0\" label=\"Chunk #0\" /></chunks>");
+                xml.AppendLine("\t\t<scenarios default_id=\"0\"><scenario id=\"0\" type=\"sp\" initial_chunk_count=\"1\" label=\"Scenario #0\">0</scenario></scenarios></chunk_info>");
+                xml.AppendLine("\t</volume>");
+                xml.AppendLine("\t<files img_no=\"0\">");
+                foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories).OrderBy(e => e, StringComparer.Ordinal))
+                {
+                    var relative = file.Substring(root.Length + 1).Replace('\\', '/');
+                    xml.AppendLine("\t\t<file targ_path=\"" + relative + "\" orig_path=\"" + relative + "\" />");
+                }
+                xml.AppendLine("\t</files>");
+                xml.AppendLine("\t<rootdir>");
+                WriteDirs(xml, root, "\t\t");
+                xml.AppendLine("\t</rootdir>");
+                xml.AppendLine("</psproject>");
+                File.WriteAllText(Path.Combine(root, "pkg.gp4"), xml.ToString());
+                return true;
+            }
+
+            private static void WriteDirs(StringBuilder xml, string dir, string indent)
+            {
+                foreach (var child in Directory.GetDirectories(dir).OrderBy(e => e, StringComparer.Ordinal))
+                {
+                    xml.AppendLine(indent + "<dir targ_name=\"" + Path.GetFileName(child) + "\">");
+                    WriteDirs(xml, child, indent + "\t");
+                    xml.AppendLine(indent + "</dir>");
+                }
+            }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+</Project>

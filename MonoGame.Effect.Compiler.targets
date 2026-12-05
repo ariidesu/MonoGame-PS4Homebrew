@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Tools\MonoGame.Effect.Compiler\**\*.cs" Link="PlayStation4\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

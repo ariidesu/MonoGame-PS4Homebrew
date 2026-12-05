@@ -1,0 +1,17 @@
+[submodule "thirdparty/runtime"]
+	path = thirdparty/runtime
+	url = https://github.com/dotnet/runtime.git
+	branch = release/10.0
+[submodule "thirdparty/opengnm-psbc"]
+	path = thirdparty/opengnm-psbc
+	url = ../opengnm-psbc
+	branch = main
+[submodule "thirdparty/opengnm"]
+	path = thirdparty/opengnm
+	url = https://github.com/PS4-OpenGNM/opengnm.git
+[submodule "thirdparty/SPIRV-Headers"]
+	path = thirdparty/SPIRV-Headers
+	url = https://github.com/KhronosGroup/SPIRV-Headers.git
+[submodule "thirdparty/Vulkan-Headers"]
+	path = thirdparty/Vulkan-Headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git

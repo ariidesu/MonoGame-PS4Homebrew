@@ -1,0 +1,125 @@
+<Project DefaultTargets="Build">
+  <PropertyGroup>
+    <PS4Root>$(MSBuildThisFileDirectory)</PS4Root>
+    <PS4BuildDir>$(PS4Root)build\</PS4BuildDir>
+    <PS4ThirdParty>$(PS4Root)thirdparty\</PS4ThirdParty>
+    <PS4MonoGame>$([System.IO.Path]::GetFullPath('$(PS4Root)..'))\</PS4MonoGame>
+    <PS4Toolchain>$(OO_PS4_TOOLCHAIN.Replace('\', '/'))</PS4Toolchain>
+    <!-- opengnm-psbc lands in build\bin; mgfxc's PlayStation4 profile runs it from PATH like dxc. -->
+    <PS4Path>PATH=$(PS4BuildDir)bin%3B$([MSBuild]::Escape($(PATH)))</PS4Path>
+  </PropertyGroup>
+
+  <Target Name="Build" DependsOnTargets="CheckTools;Submodules;Psbc;Runtime;MonoGame;Effects;Native;CxxUnwind">
+    <Message Importance="high" Text="PlayStation 4 setup done" />
+  </Target>
+
+  <Target Name="CheckTools">
+    <Error Condition="'$(OO_PS4_TOOLCHAIN)' == ''" Text="Set OO_PS4_TOOLCHAIN to the OpenOrbis PS4Toolchain folder." />
+    <Exec Command="where clang ld.lld llvm-ar llvm-nm llvm-objcopy dxc make premake5 python git" StandardOutputImportance="low" />
+  </Target>
+
+  <Target Name="Submodules">
+    <Exec Command="git submodule update --init --recursive" WorkingDirectory="$(PS4Root)" />
+  </Target>
+
+  <Target Name="Psbc">
+    <Exec Command="&quot;$(MSBuildProgramFiles32)\Microsoft Visual Studio\Installer\vswhere.exe&quot; -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath" ConsoleToMSBuild="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="PS4VisualStudio" />
+    </Exec>
+    <Error Condition="'$(PS4VisualStudio)' == ''" Text="Visual Studio 2022 with the C++ workload was not found." />
+    <Exec Command="call &quot;$(PS4VisualStudio)\VC\Auxiliary\Build\vcvars64.bat&quot; &gt;nul &amp;&amp; make -j$(NUMBER_OF_PROCESSORS) CONFIG=config.windows.mak BLAKE3_HOST_ARCH=x86_64"
+          WorkingDirectory="$(PS4ThirdParty)opengnm-psbc" IgnoreStandardErrorWarningFormat="true" />
+    <Copy SourceFiles="$(PS4ThirdParty)opengnm-psbc\opengnm-psbc" DestinationFiles="$(PS4BuildDir)bin\opengnm-psbc.exe" />
+  </Target>
+
+  <Target Name="Runtime">
+    <!-- The header overlay must match the PS4 kernel's layouts before anything compiles against it. -->
+    <Exec Command="clang --target=x86_64-pc-freebsd12-elf -fsyntax-only --sysroot=&quot;$(PS4Toolchain)&quot; -isystem &quot;$(PS4Root)runtime\include&quot; -isystem &quot;$(PS4Toolchain)/include&quot; &quot;$(PS4Root)runtime\check.c&quot;" />
+    <MakeDir Directories="$(PS4BuildDir)runtime" />
+    <Exec Command="premake5 --file=runtime/premake5.lua gmake" WorkingDirectory="$(PS4Root)" />
+    <Exec Command="make -j$(NUMBER_OF_PROCESSORS) -C build/premake-runtime" WorkingDirectory="$(PS4Root)" IgnoreStandardErrorWarningFormat="true" />
+  </Target>
+
+  <Target Name="MonoGame">
+    <Exec Command="dotnet build &quot;$(PS4MonoGame)MonoGame.Framework\MonoGame.Framework.Native.csproj&quot; -c Release -v quiet -nologo" />
+    <Exec Command="dotnet build &quot;$(PS4MonoGame)Tools\MonoGame.Content.Builder\MonoGame.Content.Builder.csproj&quot; -c Release -v quiet -nologo" />
+    <Exec Command="dotnet build &quot;$(PS4MonoGame)Tools\MonoGame.Effect.Compiler\MonoGame.Effect.Compiler.csproj&quot; -c Release -v quiet -nologo" />
+  </Target>
+
+  <Target Name="Effects">
+    <ItemGroup>
+      <PS4Effect Include="AlphaTestEffect;BasicEffect;DualTextureEffect;EnvironmentMapEffect;SkinnedEffect;SpriteEffect" />
+    </ItemGroup>
+    <MakeDir Directories="$(PS4BuildDir)native\effects" />
+    <Exec Command="dotnet &quot;$(PS4MonoGame)Artifacts\MonoGame.Effect.Compiler\Release\mgfxc.dll&quot; &quot;$(PS4MonoGame)MonoGame.Framework\Platform\Graphics\Effect\Resources\%(PS4Effect.Identity).fx&quot; &quot;$(PS4BuildDir)native\effects\%(PS4Effect.Identity).ps4.mgfxo&quot; /Profile:PlayStation4"
+          EnvironmentVariables="$(PS4Path)" StandardOutputImportance="low" StandardErrorImportance="low" IgnoreStandardErrorWarningFormat="true" />
+    <PS4EmbedFiles Files="@(PS4Effect->'$(PS4BuildDir)native\effects\%(Identity).ps4.mgfxo')" Header="$(PS4BuildDir)native\effects.h" />
+  </Target>
+
+  <Target Name="Native">
+    <Exec Command="premake5 gmake" WorkingDirectory="$(PS4Root)" />
+    <Exec Command="make -j$(NUMBER_OF_PROCESSORS) -C build/premake" WorkingDirectory="$(PS4Root)" IgnoreStandardErrorWarningFormat="true" />
+  </Target>
+
+  <!-- C++ exceptions: OpenOrbis's libunwind beside the runtime's (which lacks _Unwind_*), with shared symbols renamed. -->
+  <Target Name="CxxUnwind">
+    <Exec Command="llvm-nm --defined-only &quot;$(PS4BuildDir)runtime\libRuntime.WorkstationGC.a&quot; &gt; &quot;$(PS4BuildDir)runtime.syms.txt&quot; 2&gt;nul &amp; llvm-nm --defined-only &quot;$(PS4Toolchain)/lib/libunwind.a&quot; &gt; &quot;$(PS4BuildDir)unwind.syms.txt&quot; 2&gt;nul &amp; exit 0" />
+    <PS4ClashMap First="$(PS4BuildDir)runtime.syms.txt" Second="$(PS4BuildDir)unwind.syms.txt" Prefix="ps4cxx_" Map="$(PS4BuildDir)unwind.map" />
+    <Copy SourceFiles="$(PS4Toolchain)/lib/libunwind.a" DestinationFiles="$(PS4BuildDir)lib\libunwind_cxx.a" />
+    <Exec Command="llvm-objcopy --redefine-syms=&quot;$(PS4BuildDir)unwind.map&quot; &quot;$(PS4BuildDir)lib\libunwind_cxx.a&quot;" />
+    <Delete Files="$(PS4BuildDir)runtime.syms.txt;$(PS4BuildDir)unwind.syms.txt;$(PS4BuildDir)unwind.map" />
+  </Target>
+
+  <UsingTask TaskName="PS4EmbedFiles" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Files ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <Header ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var text = new System.Text.StringBuilder();
+        foreach (var file in Files)
+        {
+            var name = System.IO.Path.GetFileName(file.ItemSpec).Replace('.', '_');
+            var bytes = System.IO.File.ReadAllBytes(file.ItemSpec);
+            text.Append("static unsigned char ").Append(name).Append("[] = {");
+            for (int i = 0; i < bytes.Length; i++)
+                text.Append(i % 16 == 0 ? "\n\t" : " ").Append("0x").Append(bytes[i].ToString("x2")).Append(',');
+            text.Append("\n};\nstatic unsigned int ").Append(name).Append("_len = ").Append(bytes.Length).Append(";\n");
+        }
+        System.IO.File.WriteAllText(Header, text.ToString());
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <UsingTask TaskName="PS4ClashMap" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <First ParameterType="System.String" Required="true" />
+      <Second ParameterType="System.String" Required="true" />
+      <Prefix ParameterType="System.String" Required="true" />
+      <Map ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        System.Func<string, System.Collections.Generic.HashSet<string>> defined = path =>
+        {
+            var names = new System.Collections.Generic.HashSet<string>();
+            foreach (var line in System.IO.File.ReadAllLines(path))
+            {
+                var parts = line.Split(new[] { ' ' }, System.StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 3 && "TtDdBbRrVvWw".IndexOf(parts[1][0]) >= 0)
+                    names.Add(parts[2]);
+            }
+            return names;
+        };
+        var both = defined(First);
+        both.IntersectWith(defined(Second));
+        var map = new System.Text.StringBuilder();
+        foreach (var name in both)
+            map.Append(name).Append(' ').Append(Prefix).Append(name).Append('\n');
+        System.IO.File.WriteAllText(Map, map.ToString());
+        Log.LogMessage(Microsoft.Build.Framework.MessageImportance.High, "Renamed " + both.Count + " unwinder symbols");
+      ]]></Code>
+    </Task>
+  </UsingTask>
+</Project>
